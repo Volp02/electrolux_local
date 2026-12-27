@@ -16,5 +16,18 @@
     "abort": {
       "already_configured": "This device is already configured."
     }
+  },
+  "entity": {
+    "climate": {
+      "electrolux": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "frost_protection": "Frost protection (8 °C)"
+            }
+          }
+        }
+      }
+    }
   }
 }

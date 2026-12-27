@@ -16,6 +16,7 @@ A custom component for **Home Assistant** that provides **local** control for El
     *   Fan Speeds (Auto, Low, Mid, High)
     *   Target Temperature
     *   Current Temperature Sensor
+    *   Frost Protection preset (8 °C heating) on EPN/EPS/EXN/EXS models (confirmed on EPN09C38HWI)
 *   **Config Flow**: Easy setup via Home Assistant UI (manual IP entry).
 
 ## 🚀 Installation

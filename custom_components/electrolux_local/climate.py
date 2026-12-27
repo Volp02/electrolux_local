@@ -1,14 +1,22 @@
-from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACMode
+from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACMode, PRESET_NONE
 from homeassistant.const import UnitOfTemperature, ATTR_TEMPERATURE
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.config_entries import ConfigEntry
 from .const import DOMAIN, CONF_HOST
-from .electrolux import ElectroluxClimate, HVACMode as EleMode, FanMode as EleFan
+from .electrolux import ElectroluxClimate, HVACMode as EleMode, FanMode as EleFan, supports_heat_8
 import binascii
 import logging
 
 _LOGGER = logging.getLogger(__name__)
+
+PRESET_FROST_PROTECTION = "frost_protection"
+
+# HA 2026.11 renamed the temperature attributes to native_*, older versions only know the old names
+_NATIVE = "_native" if hasattr(ClimateEntity, "native_current_temperature") else ""
+_ATTR_CURRENT_TEMP = f"_attr{_NATIVE}_current_temperature"
+_ATTR_TARGET_TEMP = f"_attr{_NATIVE}_target_temperature"
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback):
     host = entry.data[CONF_HOST]
@@ -20,9 +28,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     async_add_entities([ElectroluxEntity(host, mac_bytes, name, entry.entry_id)], True)
 
 class ElectroluxEntity(ClimateEntity):
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    if _NATIVE:
+        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    else:
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_has_entity_name = True
     _attr_name = None
+    _attr_translation_key = "electrolux"
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.FAN_MODE
@@ -31,6 +43,8 @@ class ElectroluxEntity(ClimateEntity):
     )
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL, HVACMode.AUTO, HVACMode.DRY, HVACMode.FAN_ONLY]
     _attr_fan_modes = ["auto", "low", "mid", "high"]
+    _attr_preset_modes = None
+    _attr_preset_mode = None
     _attr_target_temperature_step = 1
     
     # Map HA <-> Elec
@@ -58,7 +72,30 @@ class ElectroluxEntity(ClimateEntity):
         self._attr_unique_id = unique_id
         
         self._device = None
+        self._model = None
+        self._heat_8_supported = None  # unknown until first status
         self._create_device()
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Register a device, so the entity gets a name."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._attr_unique_id)},
+            name=self._name,
+            manufacturer="Electrolux / AEG",
+            model=self._model,
+        )
+
+    def _update_preset_support(self, modelnumber):
+        """Enable the frost protection preset only on models that support HEAT_8."""
+        self._model = modelnumber
+        self._heat_8_supported = supports_heat_8(modelnumber)
+        if self._heat_8_supported:
+            self._attr_preset_modes = [PRESET_NONE, PRESET_FROST_PROTECTION]
+            self._attr_preset_mode = PRESET_NONE
+            self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
+        _LOGGER.debug("Model %s: frost protection preset %s", modelnumber,
+                      "enabled" if self._heat_8_supported else "disabled")
 
     def _create_device(self):
         """Create or recreate the device instance."""
@@ -84,12 +121,28 @@ class ElectroluxEntity(ClimateEntity):
                 mode_val = status.get('ac_mode')
                 try:
                     ele_mode = EleMode(mode_val)
-                    self._attr_hvac_mode = self._HVAC_MAP_INV.get(ele_mode, HVACMode.AUTO)
                 except ValueError:
-                    self._attr_hvac_mode = HVACMode.AUTO
+                    # Don't guess: report the state as unknown instead of AUTO
+                    _LOGGER.debug("Unknown ac_mode %s", mode_val)
+                    self._attr_hvac_mode = None
+                else:
+                    if ele_mode == EleMode.HEAT_8:
+                        self._attr_hvac_mode = HVACMode.HEAT
+                    else:
+                        self._attr_hvac_mode = self._HVAC_MAP_INV.get(ele_mode, HVACMode.AUTO)
+                    if self._heat_8_supported:
+                        self._attr_preset_mode = (
+                            PRESET_FROST_PROTECTION if ele_mode == EleMode.HEAT_8 else PRESET_NONE
+                        )
 
-            self._attr_current_temperature = status.get('envtemp')
-            self._attr_target_temperature = status.get('temp')
+            # Wait for a reply that names the model before deciding
+            if self._heat_8_supported is None and status.get('modelnumber'):
+                self._update_preset_support(status.get('modelnumber'))
+            if not is_on and self._heat_8_supported:
+                self._attr_preset_mode = PRESET_NONE
+
+            setattr(self, _ATTR_CURRENT_TEMP, status.get('envtemp'))
+            setattr(self, _ATTR_TARGET_TEMP, status.get('temp'))
             
             fan_val = status.get('ac_mark')
             try:
@@ -125,6 +178,20 @@ class ElectroluxEntity(ClimateEntity):
                 await self.hass.async_add_executor_job(self._device.set_mode, ele_mode)
         self.async_write_ha_state()
         
+    async def async_set_preset_mode(self, preset_mode):
+        if not self._heat_8_supported:
+            return
+        # "none" only has to do something when leaving frost protection
+        if preset_mode == PRESET_NONE and self._attr_preset_mode != PRESET_FROST_PROTECTION:
+            return
+        if self._attr_hvac_mode == HVACMode.OFF:
+            await self.hass.async_add_executor_job(self._device.set_power, True)
+        ele_mode = EleMode.HEAT_8 if preset_mode == PRESET_FROST_PROTECTION else EleMode.HEAT
+        await self.hass.async_add_executor_job(self._device.set_mode, ele_mode)
+        self._attr_hvac_mode = HVACMode.HEAT
+        self._attr_preset_mode = preset_mode
+        self.async_write_ha_state()
+
     async def async_set_temperature(self, **kwargs):
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp:

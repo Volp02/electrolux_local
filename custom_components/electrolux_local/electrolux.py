@@ -23,6 +23,16 @@ class HVACMode(IntEnum):
     FAN = 3
     HEAT_8 = 6
 
+# Models confirmed/expected to support HEAT_8 (8 °C frost protection).
+# Confirmed: EPN09C38HWI. The portable WP71-265WT powers OFF on ac_mode=6.
+HEAT_8_MODEL_PREFIXES = ("EPN", "EPS", "EXN", "EXS")
+
+
+def supports_heat_8(modelnumber: t.Optional[str]) -> bool:
+    """Return True if the model is known to support the 8 °C heating mode."""
+    return bool(modelnumber) and str(modelnumber).upper().startswith(HEAT_8_MODEL_PREFIXES)
+
+
 class FanMode(IntEnum):
     AUTO = 0
     LOW = 1
