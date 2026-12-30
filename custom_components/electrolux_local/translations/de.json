@@ -29,5 +29,17 @@
         }
       }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "frost_protection": "Frostschutz-Preset (8 °C) aktivieren"
+        },
+        "data_description": {
+          "frost_protection": "Nur einschalten, wenn dein Gerät das 8-°C-Heizen kann. Manche Geräte schalten sich dabei aus."
+        }
+      }
+    }
   }
 }

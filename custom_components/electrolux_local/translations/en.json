@@ -29,5 +29,17 @@
         }
       }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "frost_protection": "Enable frost protection preset (8 °C)"
+        },
+        "data_description": {
+          "frost_protection": "Only enable this if your unit supports 8 °C heating. Some units switch off instead."
+        }
+      }
+    }
   }
 }

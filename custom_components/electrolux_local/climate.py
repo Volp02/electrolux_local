@@ -4,7 +4,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.config_entries import ConfigEntry
-from .const import DOMAIN, CONF_HOST
+from .const import DOMAIN, CONF_HOST, CONF_MODEL, CONF_FROST_PROTECTION
 from .electrolux import ElectroluxClimate, HVACMode as EleMode, FanMode as EleFan, supports_heat_8
 import binascii
 import logging
@@ -19,13 +19,8 @@ _ATTR_CURRENT_TEMP = f"_attr{_NATIVE}_current_temperature"
 _ATTR_TARGET_TEMP = f"_attr{_NATIVE}_target_temperature"
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback):
-    host = entry.data[CONF_HOST]
-    mac_hex = entry.data["mac"]
-    name = entry.title
-    
-    # Init device
-    mac_bytes = binascii.unhexlify(mac_hex)
-    async_add_entities([ElectroluxEntity(host, mac_bytes, name, entry.entry_id)], True)
+    mac_bytes = binascii.unhexlify(entry.data["mac"])
+    async_add_entities([ElectroluxEntity(entry, mac_bytes)], True)
 
 class ElectroluxEntity(ClimateEntity):
     if _NATIVE:
@@ -35,6 +30,8 @@ class ElectroluxEntity(ClimateEntity):
     _attr_has_entity_name = True
     _attr_name = None
     _attr_translation_key = "electrolux"
+    # HA 2024.2 to 2024.12 warn without this, TURN_ON/TURN_OFF are declared below
+    _enable_turn_on_off_backwards_compatibility = False
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.FAN_MODE
@@ -65,15 +62,19 @@ class ElectroluxEntity(ClimateEntity):
     }
     _FAN_MAP_INV = {v: k for k, v in _FAN_MAP.items()}
 
-    def __init__(self, host, mac, name, unique_id):
-        self._host = host
+    def __init__(self, entry, mac):
+        self._entry = entry
+        self._host = entry.data[CONF_HOST]
         self._mac = mac
-        self._name = name
-        self._attr_unique_id = unique_id
+        self._name = entry.title
+        self._attr_unique_id = entry.entry_id
         
         self._device = None
-        self._model = None
-        self._heat_8_supported = None  # unknown until first status
+        self._model = entry.data.get(CONF_MODEL)
+        self._heat_8_supported = False
+        # The option wins, without it the model decides
+        if entry.options.get(CONF_FROST_PROTECTION, supports_heat_8(self._model)):
+            self._enable_frost_protection()
         self._create_device()
 
     @property
@@ -86,16 +87,19 @@ class ElectroluxEntity(ClimateEntity):
             model=self._model,
         )
 
-    def _update_preset_support(self, modelnumber):
-        """Enable the frost protection preset only on models that support HEAT_8."""
-        self._model = modelnumber
-        self._heat_8_supported = supports_heat_8(modelnumber)
-        if self._heat_8_supported:
-            self._attr_preset_modes = [PRESET_NONE, PRESET_FROST_PROTECTION]
-            self._attr_preset_mode = PRESET_NONE
-            self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
-        _LOGGER.debug("Model %s: frost protection preset %s", modelnumber,
-                      "enabled" if self._heat_8_supported else "disabled")
+    def _enable_frost_protection(self):
+        self._heat_8_supported = True
+        self._attr_preset_modes = [PRESET_NONE, PRESET_FROST_PROTECTION]
+        self._attr_preset_mode = PRESET_NONE
+        self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
+
+    async def async_update(self):
+        await self.hass.async_add_executor_job(self._poll)
+        # Remember the model in the config entry, one reply that names it is enough
+        if self._model and self._model != self._entry.data.get(CONF_MODEL):
+            self.hass.config_entries.async_update_entry(
+                self._entry, data={**self._entry.data, CONF_MODEL: self._model}
+            )
 
     def _create_device(self):
         """Create or recreate the device instance."""
@@ -105,7 +109,7 @@ class ElectroluxEntity(ClimateEntity):
         except Exception as e:
              _LOGGER.error("Failed to create device instance: %s", e)
 
-    def update(self):
+    def _poll(self):
         # Blocking call in executor
         if self._device is None:
             self._create_device()
@@ -135,9 +139,13 @@ class ElectroluxEntity(ClimateEntity):
                             PRESET_FROST_PROTECTION if ele_mode == EleMode.HEAT_8 else PRESET_NONE
                         )
 
-            # Wait for a reply that names the model before deciding
-            if self._heat_8_supported is None and status.get('modelnumber'):
-                self._update_preset_support(status.get('modelnumber'))
+            # Not every reply names the model
+            if status.get('modelnumber'):
+                self._model = status['modelnumber']
+                if (not self._heat_8_supported
+                        and CONF_FROST_PROTECTION not in self._entry.options
+                        and supports_heat_8(self._model)):
+                    self._enable_frost_protection()
             if not is_on and self._heat_8_supported:
                 self._attr_preset_mode = PRESET_NONE
 
